@@ -1485,6 +1485,55 @@ export default function abstractTest(server, config, ports) {
 			},
 		)
 
+		it('should not deadlock when publishing QoS 1 from `handleMessage`', function _test(t, done) {
+			const client = connect()
+			let publishCompleted = false
+
+			client.handleMessage = (packet, callback) => {
+				// This should not cause a deadlock
+				client.publish(
+					'test/response',
+					'response',
+					{ qos: 1 },
+					(err) => {
+						assert.ifError(err)
+						publishCompleted = true
+						callback()
+					},
+				)
+			}
+
+			client.subscribe('test/trigger')
+
+			server.once('client', (serverClient) => {
+				serverClient.on('subscribe', () => {
+					console.log(
+						'Server: client subscribed, publishing trigger message',
+					)
+					// Publish the trigger message when client subscribes
+					serverClient.publish({
+						topic: 'test/trigger',
+						payload: 'message',
+						qos: 1,
+						messageId: 5,
+					})
+				})
+
+				serverClient.on('publish', (packet) => {
+					// Send puback for QoS 1 messages
+					if (packet.qos === 1) {
+						serverClient.puback({ messageId: packet.messageId })
+					}
+				})
+			})
+
+			// Test should complete within reasonable time
+			setTimeout(() => {
+				assert(publishCompleted)
+				client.end(true, done)
+			}, 1000)
+		})
+
 		it('should handle error with async incoming store in QoS 1 `handlePublish` method', function _test(t, done) {
 			class AsyncStore extends Store {
 				put(packet, cb) {

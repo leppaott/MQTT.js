@@ -761,7 +761,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const writable = new Writable()
 		const parser = mqttPacket.parser(this.options)
 
-		let completeParse = null
 		const packets = []
 
 		this.log('connect :: calling method to clear reconnect')
@@ -779,42 +778,78 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		)
 		this.stream = this.streamBuilder(this)
 
+		let pendingStreamDone = null
+
+		const _isPublishPacket = (packet) => {
+			return packet.cmd === 'publish'
+		}
+
+		const _countPublishMessages = () => {
+			return packets.filter((packet) => _isPublishPacket(packet)).length
+		}
+
 		parser.on('packet', (packet) => {
 			this.log('parser :: on packet push to packets array.')
 			packets.push(packet)
+
+			// Start processing if this is the first packet
+			if (packets.length === 1) {
+				_processNextPacket()
+			}
 		})
 
-		const work = () => {
-			this.log('work :: getting next packet in queue')
+		const _processNextPacket = () => {
+			if (packets.length === 0) {
+				this.log('_processNextPacket :: no packets in queue')
+				return
+			}
+
 			const packet = packets.shift()
+			this.log('_processNextPacket :: processing packet', packet.cmd)
 
-			if (packet) {
-				this.log('work :: packet pulled from queue')
-				handlePacket(this, packet, nextTickWork)
-			} else {
-				this.log('work :: no packets in queue')
-				const done = completeParse
-				completeParse = null
-				this.log('work :: done flag is %s', !!done)
-				if (done) done()
-			}
-		}
+			handlePacket(this, packet, () => {
+				this.log(
+					'_processNextPacket :: packet processing complete',
+					packet.cmd,
+				)
 
-		const nextTickWork = () => {
-			if (packets.length) {
-				nextTick(work)
-			} else {
-				const done = completeParse
-				completeParse = null
-				done()
-			}
+				// Check if we can resume the stream after processing a publish message
+				if (_isPublishPacket(packet) && pendingStreamDone) {
+					const publishCount = _countPublishMessages()
+					if (publishCount < 2) {
+						this.log('_processNextPacket :: resuming stream')
+						const done = pendingStreamDone
+						pendingStreamDone = null
+						done()
+					}
+				}
+
+				// Continue processing queue
+				if (packets.length > 0) {
+					nextTick(_processNextPacket)
+				}
+			})
 		}
 
 		writable._write = (buf, enc, done) => {
-			completeParse = done
 			this.log('writable stream :: parsing buffer')
 			parser.parse(buf)
-			work()
+
+			// Apply backpressure: pause if we have 2+ regular messages in queue
+			const publishCount = _countPublishMessages()
+			if (publishCount >= 2) {
+				this.log(
+					'_write :: applying backpressure, publishCount:',
+					publishCount,
+				)
+				pendingStreamDone = done
+			} else {
+				this.log(
+					'_write :: allowing stream to continue, publishCount:',
+					publishCount,
+				)
+				done()
+			}
 		}
 
 		const streamErrorHandler = (error) => {
